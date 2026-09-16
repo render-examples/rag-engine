@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from contextlib import contextmanager
+from math import ceil
 from typing import Any, Iterator
 
 import psycopg
@@ -18,8 +19,18 @@ def database_url() -> str:
 
 
 @contextmanager
-def connection() -> Iterator[psycopg.Connection]:
-    with psycopg.connect(database_url(), row_factory=dict_row) as conn:
+def connection(
+    *,
+    connect_timeout_seconds: float | None = None,
+    statement_timeout_seconds: float | None = None,
+) -> Iterator[psycopg.Connection]:
+    options: dict[str, Any] = {}
+    if connect_timeout_seconds is not None:
+        options["connect_timeout"] = max(1, ceil(connect_timeout_seconds))
+    if statement_timeout_seconds is not None:
+        milliseconds = max(1, ceil(statement_timeout_seconds * 1000))
+        options["options"] = f"-c statement_timeout={milliseconds}"
+    with psycopg.connect(database_url(), row_factory=dict_row, **options) as conn:
         yield conn
 
 

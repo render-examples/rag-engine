@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import inspect
 from types import SimpleNamespace
 
 from app.workflow_dispatch import start_load_source
-from app.workflows.main import app
+from app.workflows.main import app, embed_pending_task
 
 
 def test_generic_workflow_tasks_register():
@@ -17,6 +18,8 @@ def test_generic_workflow_tasks_register():
     assert process.options.timeout_seconds == 1800
     load = app._registry.get_task("load_source")
     assert load.options.timeout_seconds == 86400
+    signature = inspect.signature(embed_pending_task.func)
+    assert signature.parameters["source_id"].default is None
 
 
 def test_scheduler_dispatches_generic_adapter():

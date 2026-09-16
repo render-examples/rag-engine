@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Validate a template deployment from manifest through MCP retrieval."""
+"""Run bounded, synchronous deployment diagnostics."""
 
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import os
-import subprocess
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -16,13 +15,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from dotenv import load_dotenv
 
-from mcp import Client
-
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from app.config import load_config
 from app.db import connection, fetch_one
-from app.mcp.server import create_mcp, readiness
 from app.registry import create_adapter, create_embedding_provider
 
 
@@ -30,29 +26,62 @@ def result(name: str, ok: bool, detail: Any) -> dict[str, Any]:
     return {"check": name, "status": "ok" if ok else "failed", "detail": detail}
 
 
-async def check_mcp() -> dict[str, Any]:
-    config = load_config()
-    async with Client(create_mcp(config)) as client:
-        tools = await client.list_tools()
-        names = [tool.name for tool in tools.tools]
-        response = await client.call_tool(
-            f"{config.mcp.namespace}.search.keyword",
-            {"query": "workflow", "limit": 1},
-        )
-        passages = (response.structured_content or {}).get("passages", [])
-        citation_ok = not passages or bool(passages[0].get("citation"))
-        return {"tools": names, "citation_ok": citation_ok}
+def adapter_checks(config) -> tuple[dict[str, Any], dict[str, Any]]:
+    details: list[dict[str, Any]] = []
+    required = {
+        config.embedding.endpoint_env,
+        config.embedding.api_key_env,
+        config.mcp.token_env,
+        "DATABASE_URL",
+    }
+    for adapter_config in sorted(config.adapters.values(), key=lambda item: item.id):
+        if not adapter_config.enabled:
+            continue
+        required.update(adapter_config.required_env)
+        try:
+            adapter = create_adapter(config, adapter_config.id)
+            missing = sorted(adapter.missing_environment())
+            details.append(
+                {
+                    "id": adapter.id,
+                    "configured": not missing,
+                    "missing": missing,
+                }
+            )
+        except Exception as exc:
+            details.append(
+                {
+                    "id": adapter_config.id,
+                    "configured": False,
+                    "error": str(exc),
+                }
+            )
+    missing_environment = sorted(name for name in required if not os.environ.get(name, "").strip())
+    return (
+        result(
+            "adapters",
+            all(detail["configured"] for detail in details),
+            {"enabled": details},
+        ),
+        result(
+            "environment",
+            not missing_environment,
+            {"missing": missing_environment},
+        ),
+    )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--check-workflow",
-        action="store_true",
-        help="Also require local Render Workflow task registration",
+        "--timeout-seconds",
+        type=float,
+        default=10,
+        help="Per-dependency timeout (default: 10)",
     )
-    parser.add_argument("--workflow-port", type=int, default=8120)
     args = parser.parse_args()
+    if args.timeout_seconds <= 0:
+        parser.error("--timeout-seconds must be positive")
     checks: list[dict[str, Any]] = []
 
     try:
@@ -62,74 +91,103 @@ def main() -> int:
         print(json.dumps({"status": "failed", "checks": [result("manifest", False, str(exc))]}))
         return 1
 
-    adapter = create_adapter(config)
-    missing = adapter.missing_environment()
-    checks.append(result("adapter", adapter.configured(), {"id": adapter.id, "missing": missing}))
-
-    missing_env = [name for name in config.required_environment() if not os.environ.get(name)]
-    checks.append(result("environment", not missing_env, {"missing": missing_env}))
+    checks.extend(adapter_checks(config))
 
     try:
-        with connection() as conn:
+        with connection(
+            connect_timeout_seconds=3,
+            statement_timeout_seconds=3,
+        ) as conn:
             database = fetch_one(
                 conn,
                 """
                 SELECT
                   (SELECT count(*) FROM schema_migrations)::int AS migrations,
                   (SELECT count(*) FROM documents)::int AS documents,
-                  (SELECT count(*) FROM chunks)::int AS chunks
+                  (SELECT count(*) FROM chunks)::int AS chunks,
+                  (
+                    SELECT count(*) FROM sync_runs WHERE status = 'running'
+                  )::int AS running_syncs
                 """,
             )
+            profiles = conn.execute(
+                """
+                SELECT id, dimension, fingerprint, active
+                FROM embedding_profiles
+                ORDER BY id
+                """
+            ).fetchall()
+            storage = fetch_one(
+                conn,
+                """
+                SELECT format_type(a.atttypid, a.atttypmod) AS vector_type
+                FROM pg_attribute a
+                JOIN pg_class c ON c.oid = a.attrelid
+                WHERE c.relname = 'chunks' AND a.attname = 'embedding'
+                """,
+            )
+            coverage = fetch_one(
+                conn,
+                """
+                SELECT
+                  count(*)::int AS total,
+                  count(*) FILTER (
+                    WHERE embedding_status = 'pending'
+                  )::int AS pending,
+                  count(*) FILTER (
+                    WHERE embedding_status = 'dead_letter'
+                  )::int AS dead_letter,
+                  count(*) FILTER (
+                    WHERE embedding_status = 'complete'
+                      AND (
+                        embedding IS NULL
+                        OR embedding_profile_id IS DISTINCT FROM %s
+                        OR embedding_fingerprint IS DISTINCT FROM %s
+                      )
+                  )::int AS mismatched_complete
+                FROM chunks
+                """,
+                (config.embedding.profile_id, config.embedding.fingerprint),
+            )
         checks.append(result("database", True, database))
+        match = re.fullmatch(r"vector\((\d+)\)", str(storage["vector_type"]))
+        profile_ok = (
+            len(profiles) == 1
+            and profiles[0]["active"]
+            and profiles[0]["id"] == config.embedding.profile_id
+            and profiles[0]["fingerprint"] == config.embedding.fingerprint
+            and int(profiles[0]["dimension"]) == config.embedding.dimension
+            and match is not None
+            and int(match.group(1)) == config.embedding.dimension
+        )
+        checks.append(
+            result(
+                "embedding_profile",
+                profile_ok,
+                {"database": profiles, "manifest": config.embedding.profile_id},
+            )
+        )
+        coverage_ok = not any(
+            int(coverage[key]) for key in ("pending", "dead_letter", "mismatched_complete")
+        )
+        checks.append(result("embedding_coverage", coverage_ok, coverage))
     except Exception as exc:
         checks.append(result("database", False, str(exc)))
 
-    ready = readiness(config)
-    checks.append(result("readiness", ready["status"] == "ok", ready))
-
     try:
-        provider = create_embedding_provider(config)
-        vector = provider.embed_query("template health check")
-        checks.append(
-            result(
-                "embedding",
-                len(vector) == config.embedding.dimension,
-                {"dimension": len(vector), "fingerprint": config.embedding.fingerprint},
-            )
+        identity = create_embedding_provider(config).probe_readiness(
+            timeout_seconds=args.timeout_seconds
         )
+        identity_ok = (
+            identity.get("status") == "ok"
+            and identity.get("identity_verified")
+            and identity.get("model") == config.embedding.model_alias
+            and identity.get("fingerprint") == config.embedding.fingerprint
+            and int(identity.get("dimension", -1)) == config.embedding.dimension
+        )
+        checks.append(result("embedding_service", bool(identity_ok), identity))
     except Exception as exc:
-        checks.append(result("embedding", False, str(exc)))
-
-    try:
-        mcp_result = asyncio.run(check_mcp())
-        checks.append(result("mcp", mcp_result["citation_ok"], mcp_result))
-    except Exception as exc:
-        checks.append(result("mcp", False, str(exc)))
-
-    if args.check_workflow:
-        try:
-            completed = subprocess.run(
-                [
-                    os.environ.get("RENDER_CLI", "render"),
-                    "workflows",
-                    "tasks",
-                    "list",
-                    "--local",
-                    "--port",
-                    str(args.workflow_port),
-                    "-o",
-                    "json",
-                ],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=15,
-            )
-            tasks = [row["name"] for row in json.loads(completed.stdout)]
-            expected = {"load_source", "process_batch", "embed_pending"}
-            checks.append(result("workflow", expected.issubset(tasks), {"tasks": tasks}))
-        except Exception as exc:
-            checks.append(result("workflow", False, str(exc)))
+        checks.append(result("embedding_service", False, str(exc)))
 
     ok = all(check["status"] == "ok" for check in checks)
     print(json.dumps({"status": "ok" if ok else "failed", "checks": checks}, indent=2, default=str))

@@ -48,11 +48,12 @@ def create_adapter(config: RagEngineConfig, adapter_id: str | None = None) -> So
     return factory(adapter_config)
 
 
-def create_embedding_provider(config: RagEngineConfig) -> EmbeddingProvider:
+def create_embedding_provider(
+    config: RagEngineConfig,
+) -> EmbeddingProvider:
+    selected = config.embedding
     try:
-        factory = EMBEDDING_PROVIDERS[config.embedding.provider]
+        factory = EMBEDDING_PROVIDERS[selected.provider]
     except KeyError as exc:
-        raise ValueError(
-            f"unregistered embedding provider: {config.embedding.provider}"
-        ) from exc
-    return factory(config.embedding)
+        raise ValueError(f"unregistered embedding provider: {selected.provider}") from exc
+    return factory(selected)

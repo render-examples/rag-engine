@@ -3,32 +3,145 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, Sequence
 
 import psycopg
 
-from app.config import EmbeddingConfig
 from app.db import execute, fetch_one
 from app.models import Chunk, Entity, NormalizedDocument
+
+
+class TombstonedRecordError(RuntimeError):
+    """A normal payload attempted to recreate a sticky-deleted identity."""
+
+
+def lock_source_record(
+    conn: psycopg.Connection,
+    source_id: str,
+    external_id: str,
+) -> None:
+    execute(
+        conn,
+        "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
+        (f"source-record:{source_id}:{external_id}",),
+    )
+
+
+def tombstoned_external_ids(
+    conn: psycopg.Connection,
+    source_id: str,
+    external_ids: Sequence[str],
+) -> set[str]:
+    if not external_ids:
+        return set()
+    return {
+        str(row["external_id"])
+        for row in conn.execute(
+            """
+            SELECT external_id
+            FROM documents
+            WHERE source_id = %s
+              AND external_id = ANY(%s)
+              AND status = 'deleted'
+            """,
+            (source_id, list(external_ids)),
+        ).fetchall()
+    }
 
 
 def _json(value: Any) -> str:
     return json.dumps(value, default=str)
 
 
-def upsert_document(
-    conn: psycopg.Connection, document: NormalizedDocument
-) -> tuple[str, bool]:
+def upsert_document(conn: psycopg.Connection, document: NormalizedDocument) -> tuple[str, bool]:
+    lock_source_record(conn, document.source_id, document.external_id)
     existing = fetch_one(
         conn,
         """
-        SELECT id, content_hash
+        SELECT id, content_hash, status
         FROM documents
         WHERE source_id = %s AND external_id = %s
+        FOR UPDATE
         """,
         (document.source_id, document.external_id),
     )
+    if existing and existing["status"] == "deleted" and document.status != "deleted":
+        raise TombstonedRecordError(
+            f"source record is tombstoned: {document.source_id}/{document.external_id}"
+        )
     changed = existing is None or existing["content_hash"] != document.content_hash
+
+    if document.status == "deleted":
+        row = conn.execute(
+            """
+            INSERT INTO documents (
+              source_id, external_id, kind, title, url, occurred_at,
+              source_updated_at, status, metadata, raw, content_hash,
+              chunking_fingerprint
+            ) VALUES (%s, %s, 'tombstone', NULL, NULL, %s, %s, 'deleted',
+                      '{}', NULL, %s, NULL)
+            ON CONFLICT (source_id, external_id) DO UPDATE SET
+              kind = 'tombstone',
+              title = NULL,
+              url = NULL,
+              occurred_at = EXCLUDED.occurred_at,
+              source_updated_at = EXCLUDED.source_updated_at,
+              status = 'deleted',
+              metadata = '{}',
+              raw = NULL,
+              content_hash = EXCLUDED.content_hash,
+              chunking_fingerprint = NULL,
+              updated_at = now()
+            RETURNING id
+            """,
+            (
+                document.source_id,
+                document.external_id,
+                document.occurred_at,
+                document.updated_at,
+                document.content_hash,
+            ),
+        ).fetchone()
+        document_id = str(row["id"])
+        entity_ids = [
+            str(entity["entity_id"])
+            for entity in conn.execute(
+                "SELECT entity_id FROM document_entities WHERE document_id = %s",
+                (document_id,),
+            ).fetchall()
+        ]
+        execute(conn, "DELETE FROM content_units WHERE document_id = %s", (document_id,))
+        execute(conn, "DELETE FROM document_entities WHERE document_id = %s", (document_id,))
+        execute(conn, "DELETE FROM chunks WHERE document_id = %s", (document_id,))
+        if entity_ids:
+            conn.execute(
+                """
+                UPDATE entities entity SET
+                  metadata = '{}',
+                  updated_at = now()
+                WHERE entity.id = ANY(%s::uuid[])
+                  AND EXISTS (
+                    SELECT 1
+                    FROM document_entities reference
+                    WHERE reference.entity_id = entity.id
+                  )
+                """,
+                (entity_ids,),
+            )
+            conn.execute(
+                """
+                DELETE FROM entities entity
+                WHERE entity.id = ANY(%s::uuid[])
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM document_entities reference
+                    WHERE reference.entity_id = entity.id
+                  )
+                """,
+                (entity_ids,),
+            )
+        return document_id, changed
+
     row = conn.execute(
         """
         INSERT INTO documents (
@@ -64,20 +177,8 @@ def upsert_document(
     ).fetchone()
     document_id = str(row["id"])
     if changed:
-        if document.status == "deleted":
-            execute(
-                conn,
-                "DELETE FROM content_units WHERE document_id = %s",
-                (document_id,),
-            )
-            execute(
-                conn,
-                "DELETE FROM document_entities WHERE document_id = %s",
-                (document_id,),
-            )
-        else:
-            replace_content_units(conn, document_id, document)
-            replace_entities(conn, document_id, document.source_id, document.entities)
+        replace_content_units(conn, document_id, document)
+        replace_entities(conn, document_id, document.source_id, document.entities)
     return document_id, changed
 
 
@@ -107,9 +208,7 @@ def replace_content_units(
         )
 
 
-def _upsert_entity(
-    conn: psycopg.Connection, source_id: str, entity: Entity
-) -> str:
+def _upsert_entity(conn: psycopg.Connection, source_id: str, entity: Entity) -> str:
     if entity.external_id:
         row = conn.execute(
             """
@@ -161,6 +260,17 @@ def replace_entities(
     source_id: str,
     entities: tuple[Entity, ...],
 ) -> None:
+    previous_entity_ids = [
+        str(row["entity_id"])
+        for row in conn.execute(
+            """
+            SELECT entity_id
+            FROM document_entities
+            WHERE document_id = %s
+            """,
+            (document_id,),
+        ).fetchall()
+    ]
     execute(conn, "DELETE FROM document_entities WHERE document_id = %s", (document_id,))
     for entity in entities:
         if not entity.external_id and not entity.name:
@@ -175,13 +285,46 @@ def replace_entities(
             """,
             (document_id, entity_id),
         )
+    if previous_entity_ids:
+        conn.execute(
+            """
+            UPDATE entities entity SET
+              metadata = '{}',
+              updated_at = now()
+            WHERE entity.id = ANY(%s::uuid[])
+              AND NOT EXISTS (
+                SELECT 1
+                FROM document_entities replacement
+                WHERE replacement.entity_id = entity.id
+                  AND replacement.document_id = %s
+              )
+              AND EXISTS (
+                SELECT 1
+                FROM document_entities surviving
+                WHERE surviving.entity_id = entity.id
+              )
+            """,
+            (previous_entity_ids, document_id),
+        )
+        conn.execute(
+            """
+            DELETE FROM entities entity
+            WHERE entity.id = ANY(%s::uuid[])
+              AND NOT EXISTS (
+                SELECT 1
+                FROM document_entities reference
+                WHERE reference.entity_id = entity.id
+              )
+            """,
+            (previous_entity_ids,),
+        )
 
 
 def replace_chunks(
     conn: psycopg.Connection,
     document_id: str,
     chunks: list[Chunk],
-    profile: EmbeddingConfig,
+    chunking_fingerprint: str,
 ) -> None:
     new_hashes = [chunk.content_hash for chunk in chunks]
     execute(
@@ -224,9 +367,9 @@ def replace_chunks(
                 """
                 INSERT INTO chunks (
                   document_id, sequence, start_unit_sequence, end_unit_sequence,
-                  text, token_estimate, locator, content_hash,
-                  embedding_profile_id, embedding_fingerprint, embedding_status
-                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')
+                  text, token_estimate, locator, content_hash
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                RETURNING id
                 """,
                 (
                     document_id,
@@ -237,9 +380,12 @@ def replace_chunks(
                     chunk.token_estimate,
                     _json(chunk.locator.value),
                     chunk.content_hash,
-                    profile.profile_id,
-                    profile.fingerprint,
                 ),
+            )
+            existing = fetch_one(
+                conn,
+                "SELECT id FROM chunks WHERE document_id = %s AND sequence = %s",
+                (document_id, chunk.sequence),
             )
     if new_hashes:
         execute(
@@ -255,28 +401,25 @@ def replace_chunks(
     execute(
         conn,
         """
-        INSERT INTO embedding_jobs (
-          document_id, profile_id, status, chunk_count, embedded_count
-        )
-        SELECT
-          %s, %s,
-          CASE
-            WHEN count(*) = 0 THEN 'complete'
-            WHEN count(*) FILTER (WHERE embedding_status = 'complete') = count(*)
-              THEN 'complete'
-            WHEN count(*) FILTER (WHERE embedding_status = 'complete') > 0
-              THEN 'partial'
-            ELSE 'pending'
-          END,
-          count(*)::int,
-          count(*) FILTER (WHERE embedding_status = 'complete')::int
-        FROM chunks WHERE document_id = %s
-        ON CONFLICT (document_id, profile_id) DO UPDATE SET
-          status = EXCLUDED.status,
-          chunk_count = EXCLUDED.chunk_count,
-          embedded_count = EXCLUDED.embedded_count,
-          last_error = NULL,
-          updated_at = now()
+        UPDATE documents SET chunking_fingerprint = %s
+        WHERE id = %s
         """,
-        (document_id, profile.profile_id, document_id),
+        (chunking_fingerprint, document_id),
     )
+
+
+def document_needs_rechunk(
+    conn: psycopg.Connection,
+    document_id: str,
+    chunking_fingerprint: str,
+) -> bool:
+    row = fetch_one(
+        conn,
+        """
+        SELECT chunking_fingerprint IS DISTINCT FROM %s AS stale
+        FROM documents
+        WHERE id = %s
+        """,
+        (chunking_fingerprint, document_id),
+    )
+    return bool(row and row["stale"])

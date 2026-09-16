@@ -46,11 +46,13 @@ embedding:
   document_prefix: "search_document: "
   query_prefix: "search_query: "
   batch_size: 32
+  input_reserve_tokens: 32
   normalized: true
   model_artifact:
     repository: blissie/nomic-embed-text-v1.5-Q4_K_M-GGUF
     filename: nomic-embed-text-v1.5-q4_k_m.gguf
     revision: 6021f75b03706ff968a5e4973098a27b39da6769
+    sha256: bb8103e0792942dd309c62e68ea7e30931ba73491fb91bba0f76298e4bd7e37f
     pooling: mean
     context_tokens: 2048
 

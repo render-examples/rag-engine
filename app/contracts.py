@@ -8,13 +8,43 @@ from typing import Any, Protocol, Sequence
 import psycopg
 
 from app.config import AdapterConfig, EmbeddingConfig
-from app.models import Chunk, ContentUnit, NormalizedDocument, RecordRef
+from app.models import (
+    Chunk,
+    ContentUnit,
+    NormalizedDocument,
+    RecordRef,
+)
 
 
 class AdapterError(RuntimeError):
     def __init__(self, message: str, *, retryable: bool = True) -> None:
         super().__init__(message)
         self.retryable = retryable
+
+
+class EmbeddingError(AdapterError):
+    """Base provider error with queue handling semantics."""
+
+
+class EmbeddingInputError(EmbeddingError):
+    """A permanent rejection caused by one or more input items."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, retryable=False)
+
+
+class EmbeddingFatalError(EmbeddingError):
+    """A contract, authentication, model, or configuration failure."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, retryable=False)
+
+
+class EmbeddingTransientError(EmbeddingError):
+    """A service failure that should leave work pending for retry."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message, retryable=True)
 
 
 class SourceAdapter(Protocol):
@@ -44,7 +74,6 @@ class SourceAdapter(Protocol):
         document: NormalizedDocument,
     ) -> None: ...
 
-
 class Chunker(Protocol):
     def chunk(self, units: Sequence[ContentUnit]) -> list[Chunk]: ...
 
@@ -58,4 +87,8 @@ class EmbeddingProvider(Protocol):
 
     def embed_query(self, text: str) -> list[float]: ...
 
-    def health(self) -> dict[str, Any]: ...
+    def service_identity(self, timeout_seconds: float = 10) -> dict[str, Any]: ...
+
+    def probe_readiness(self, timeout_seconds: float = 10) -> dict[str, Any]: ...
+
+    def health(self, timeout_seconds: float = 10) -> dict[str, Any]: ...

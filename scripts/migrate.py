@@ -26,9 +26,7 @@ def migration_files(config: RagEngineConfig, include_adapters: set[str]) -> list
         adapter.kind for adapter in config.adapters.values() if adapter.enabled
     } | include_adapters
     for adapter_id in sorted(enabled):
-        files.extend(
-            sorted((ROOT / "app" / "adapters" / adapter_id / "migrations").glob("*.sql"))
-        )
+        files.extend(sorted((ROOT / "app" / "adapters" / adapter_id / "migrations").glob("*.sql")))
     return files
 
 
@@ -37,28 +35,17 @@ def migration_id(path: Path) -> str:
 
 
 def render_sql(path: Path, config: RagEngineConfig) -> str:
-    return (
-        path.read_text()
-        .replace("{{EMBEDDING_DIMENSION}}", str(config.embedding.dimension))
-        .replace("{{FULL_TEXT_LANGUAGE}}", config.full_text_language)
-    )
+    replacements = {
+        "{{EMBEDDING_DIMENSION}}": str(config.embedding.dimension),
+        "{{FULL_TEXT_LANGUAGE}}": config.full_text_language,
+    }
+    rendered = path.read_text()
+    for token, value in replacements.items():
+        rendered = rendered.replace(token, value)
+    return rendered
 
 
 def ensure_migration_catalog(conn) -> None:
-    legacy = conn.execute(
-        """
-        SELECT EXISTS (
-          SELECT 1 FROM information_schema.columns
-          WHERE table_schema = 'public'
-            AND table_name = 'schema_migrations'
-            AND column_name = 'filename'
-        ) AS legacy
-        """
-    ).fetchone()["legacy"]
-    if legacy:
-        raise RuntimeError(
-            "legacy schema detected; this clean-slate template requires a fresh database"
-        )
     execute(
         conn,
         """
@@ -93,35 +80,58 @@ def seed_configuration(conn, config: RagEngineConfig) -> None:
             ),
         )
     embedding = config.embedding
-    execute(conn, "UPDATE embedding_profiles SET active = false WHERE active")
-    execute(
-        conn,
+    storage = conn.execute(
         """
-        INSERT INTO embedding_profiles (
-          id, provider, model, dimension, document_prefix, query_prefix,
-          normalized, fingerprint, active
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true)
-        ON CONFLICT (id) DO UPDATE SET
-          provider = EXCLUDED.provider,
-          model = EXCLUDED.model,
-          dimension = EXCLUDED.dimension,
-          document_prefix = EXCLUDED.document_prefix,
-          query_prefix = EXCLUDED.query_prefix,
-          normalized = EXCLUDED.normalized,
-          fingerprint = EXCLUDED.fingerprint,
-          active = true
+        SELECT format_type(a.atttypid, a.atttypmod) AS vector_type
+        FROM pg_attribute a
+        JOIN pg_class c ON c.oid = a.attrelid
+        WHERE c.relname = 'chunks' AND a.attname = 'embedding'
+        """
+    ).fetchone()
+    if storage and storage["vector_type"] != f"vector({embedding.dimension})":
+        raise RuntimeError(
+            f"candidate dimension {embedding.dimension} differs from database "
+            f"storage {storage['vector_type']}; run "
+            "scripts/change_embedding_profile.py with explicit dimension confirmation"
+        )
+    profiles = conn.execute(
+        """
+        SELECT id, fingerprint, active
+        FROM embedding_profiles
+        FOR UPDATE
         """,
-        (
-            embedding.profile_id,
-            embedding.provider,
-            embedding.model,
-            embedding.dimension,
-            embedding.document_prefix,
-            embedding.query_prefix,
-            embedding.normalized,
-            embedding.fingerprint,
-        ),
-    )
+    ).fetchall()
+    if profiles and (
+        len(profiles) != 1
+        or not profiles[0]["active"]
+        or profiles[0]["id"] != embedding.profile_id
+        or profiles[0]["fingerprint"] != embedding.fingerprint
+    ):
+        raise RuntimeError(
+            "database vectors use a different embedding contract. Normal migration "
+            "will not activate it silently; schedule a maintenance window and run "
+            "`python scripts/change_embedding_profile.py --confirm-maintenance`"
+        )
+    if not profiles:
+        execute(
+            conn,
+            """
+            INSERT INTO embedding_profiles (
+              id, provider, model, dimension, document_prefix, query_prefix,
+              normalized, fingerprint, active
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, true)
+            """,
+            (
+                embedding.profile_id,
+                embedding.provider,
+                embedding.model,
+                embedding.dimension,
+                embedding.document_prefix,
+                embedding.query_prefix,
+                embedding.normalized,
+                embedding.fingerprint,
+            ),
+        )
 
 
 def main() -> int:
@@ -141,9 +151,7 @@ def main() -> int:
 
     with connection() as conn:
         ensure_migration_catalog(conn)
-        applied = {
-            row["id"] for row in fetch_all(conn, "SELECT id FROM schema_migrations")
-        }
+        applied = {row["id"] for row in fetch_all(conn, "SELECT id FROM schema_migrations")}
         pending = [path for path in files if migration_id(path) not in applied]
         for path in pending:
             identifier = migration_id(path)
@@ -159,6 +167,7 @@ def main() -> int:
             seed_configuration(conn, config)
 
     print(f"Applied {len(pending)} migration(s).")
+    print("Embedding configuration is active.")
     return 0
 
 

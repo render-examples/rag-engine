@@ -84,7 +84,7 @@
       "required": [
         "profile_id", "provider", "model", "dimension", "endpoint_env",
         "api_key_env", "document_prefix", "query_prefix", "batch_size",
-        "normalized", "model_artifact"
+        "input_reserve_tokens", "normalized", "model_artifact"
       ],
       "properties": {
         "profile_id": { "type": "string", "minLength": 1 },
@@ -96,15 +96,21 @@
         "document_prefix": { "type": "string" },
         "query_prefix": { "type": "string" },
         "batch_size": { "type": "integer", "minimum": 1, "maximum": 256 },
+        "input_reserve_tokens": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 8192
+        },
         "normalized": { "type": "boolean" },
         "model_artifact": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["repository", "filename", "revision", "pooling", "context_tokens"],
+          "required": ["repository", "filename", "revision", "sha256", "pooling", "context_tokens"],
           "properties": {
             "repository": { "type": "string", "minLength": 1 },
             "filename": { "type": "string", "minLength": 1 },
             "revision": { "type": "string", "minLength": 7 },
+            "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
             "pooling": { "type": "string", "minLength": 1 },
             "context_tokens": { "type": "integer", "minimum": 128 }
           }

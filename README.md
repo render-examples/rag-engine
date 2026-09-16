@@ -1,46 +1,39 @@
 # RAG Engine
-Memory and hybrid search for agents, built on Render.
 
-A fork-and-deploy template for loading external data through Render Workflows,
-normalizing it into Postgres and pgvector, generating embeddings over Render's private
-network, and exposing citation-backed retrieval through an MCP.
-
-
-
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/render-examples/pg-rag-engine)
+A fork-and-deploy DIY application for loading external data with Render
+Workflows, storing canonical documents in Postgres/pgvector, embedding through
+one private service, and exposing citation-backed search through MCP.
 
 ```text
-Source adapter → Render Workflow → Postgres/pgvector
-                                      ↑       ↓
-                         private embeddings  Python MCP → agent
+source adapter → orchestrated sync → Postgres/pgvector
+                                          ↑       ↓
+                              private embeddings  MCP → agent
 ```
-
-The repository is intentionally an application, not a framework. Fork it, edit
-`rag-engine.yaml`, and keep the full pipeline visible and debuggable.
 
 ## Included adapters
 
-- `json` is enabled by default and loads six credential-free example documents.
-- `gong` is a production reference for pagination, rate limiting, calls,
-  transcripts, speakers, CRM projections, and retry behavior.
+- `json` loads six credential-free example documents.
+- `gong` is a reference for pagination, calls, transcripts, speakers, CRM
+  projections, and retry behavior.
 
-Both produce the same canonical `Document → ContentUnit → Chunk` model and use
-the same Workflows, embeddings, search functions, and generic MCP tools.
+Both produce the canonical `Document → ContentUnit → Chunk` model.
 
 ## Quick start
 
 Requirements: Docker, Python 3.12+, and Render CLI 2.28+ for Workflow testing.
+
+To exercise the Workflow locally, set `RENDER_USE_LOCAL_DEV=true` (commented in
+`.env.example`), run `python -m app.workflows.main`, and dispatch a sync with
+`python scripts/start_load_workflow.py`. Roughly a third of `pytest` requires a
+live database, so start Docker Compose and run migrations first.
 
 ```bash
 cp .env.example .env
 python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements-dev.txt
-
 docker compose up -d postgres
-python scripts/migrate.py
 
-# Build and run the manifest-selected private model
 docker build -f embedding-service/Dockerfile -t rag-embeddings .
 docker run --rm -d --name rag-embeddings \
   -p 10000:10000 \
@@ -48,194 +41,63 @@ docker run --rm -d --name rag-embeddings \
   -e EMBEDDING_API_KEY=dev-embedding-key \
   rag-embeddings
 
-# Load, chunk, and embed the bundled JSON source
+python scripts/migrate.py
 python scripts/load.py \
   --from 2026-09-01T00:00:00Z \
   --to 2026-10-01T00:00:00Z \
   --update-checkpoint
-
 python scripts/doctor.py
 pytest -q
 ```
 
-## Configuration
+The date window is inert for the default adapter: `rag-engine.yaml` sets
+`ignore_window: true` on the JSON source, so `discover` skips both bounds. Pass
+`--skip-embeddings` to `scripts/load.py` for a database-only smoke test that does
+not need the embedding container.
 
-`rag-engine.yaml` is the only non-secret application configuration. Its schema is
-`rag-engine.schema.json`.
+## Deploy to Render
 
-It selects:
-
-- Resource naming
-- Enabled adapters and their batch/concurrency policies
-- Full-text language
-- Chunk target, overlap, and minimum size
-- Embedding provider, model artifact, revision, prefixes, dimension, and server
-  settings
-- MCP namespace and generic filters
-
-Adapters declare environment-variable names; secret values stay in Render
-environment variables.
-
-## Canonical storage
-
-Core migrations create:
-
-- `sources`
-- `documents`
-- `content_units`
-- `entities` and `document_entities`
-- `chunks`
-- `sync_runs` and `source_checkpoints`
-- `embedding_profiles` and `embedding_jobs`
-
-Adapter migrations add optional projections linked by `document_id`. The Gong
-adapter adds users, calls, participants, CRM associations, topics, trackers,
-and `gong_call_context`.
-
-The schema is generated for the embedding dimension and full-text language in
-`rag-engine.yaml`. This template targets fresh databases and has no legacy
-compatibility layer.
-
-## Render Workflows
-
-The all-Python Workflow app registers:
-
-- `load_source(adapter_id, from_datetime, to_datetime, update_source_checkpoint)`
-- `process_batch(adapter_id, record_refs)`
-- `embed_pending(profile_id)`
-
-The source adapter controls batch size and whether child batches are sequential
-or bounded-concurrent. Canonical writes are idempotent. Checkpoints advance only
-after every batch and embedding task succeeds and can never move backward.
-
-Run locally:
-
-```bash
-render workflows dev -- .venv/bin/python -m app.workflows.main
-render workflows tasks list --local
-```
-
-Render Workflows are currently created outside Blueprints. Create
-`rag-pipeline` from the repository root:
+`render.yaml` creates `rag-db`, one private `rag-embeddings` service,
+`rag-mcp`, and `rag-scheduler`. Render Workflows are created separately as
+`rag-pipeline`:
 
 ```text
 Build command: pip install -r requirements.txt
 Start command: python -m app.workflows.main
 ```
 
-Give the Workflow `DATABASE_URL`, embedding service variables, and credentials
-for every enabled adapter.
-
-Start an initial or historical load:
-
-```bash
-python scripts/start_load_workflow.py \
-  --adapter json \
-  --from 2026-09-01 \
-  --to 2026-09-30 \
-  --update-checkpoint
-```
-
-## Embedding models
-
-The default provider calls an OpenAI-compatible private service. The Docker
-builder reads the model repository, filename, immutable revision, alias,
-pooling, and context directly from `rag-engine.yaml`.
-
-For a same-dimension model change:
+Give the Workflow `DATABASE_URL`, `EMBEDDING_SERVICE_URL`,
+`EMBEDDING_API_KEY`, and credentials for enabled adapters. The scheduler only
+needs its Render API key and dispatches `rag-pipeline/load_source`.
 
 ```bash
-# Edit rag-engine.yaml, rebuild the private service, then:
-python scripts/change_embedding_profile.py
-python scripts/embed.py
+render blueprints validate ./render.yaml
 ```
 
-The profile fingerprint changes and existing chunks become pending. For a
-dimension change:
+There is no `render blueprint launch` command — `blueprints validate` is the only
+subcommand. Launch the Blueprint from the Dashboard with **New → Blueprint**
+against the connected repository.
 
-```bash
-python scripts/change_embedding_profile.py --confirm-dimension-change
-```
-
-This intentionally rebuilds the vector column, search functions, and HNSW index
-before full re-embedding. Readiness fails on profile, dimension, or model-service
-mismatch.
-
-## MCP
-
-The authenticated Python MCP service exposes:
-
-- `rag.schema.describe`
-- `rag.sources.list`
-- `rag.documents.list`
-- `rag.documents.get`
-- `rag.search.keyword`
-- `rag.search.semantic`
-- `rag.search.hybrid`
-
-Every document and passage includes a canonical citation with source,
-document/external IDs, URL, chunk/unit range, and adapter locator. Enabled
-adapters may add tools such as `rag.gong.calls.list` and
-`rag.gong.calls.get`.
-
-Run locally:
-
-```bash
-python -m app.mcp.server
-```
-
-Run locally:
-
-```bash
-python -m app.mcp.server
-```
-
-## Render deployment
-
-`render.yaml` creates:
-
-- `rag-db`
-- `rag-embeddings`
-- `rag-mcp`
-- `rag-scheduler`
-
-The scheduler only has a Render API key and starts
-`rag-pipeline/load_source`; data-source and database credentials remain on the
-Workflow service.
-
-```bash
-render blueprints validate
-render blueprint launch
-```
-
-Then create the Workflow service.
+Two Blueprint settings affect the runbook: `rag-mcp` runs
+`python scripts/migrate.py` as its `preDeployCommand`, so migrations run on every
+MCP deploy and a profile mismatch fails the deploy; and `rag-embeddings` has
+`autoDeployTrigger: off`, so it must be deployed manually.
 
 ## Adding a source
 
-See [docs/ADAPTERS.md](docs/ADAPTERS.md). In short:
+Satisfy the `SourceAdapter` protocol in `app/contracts.py` — it is structural
+typing, so do not subclass it. Register the constructor in `app/registry.py`,
+which is keyed by adapter **kind**, then add a manifest entry in
+`rag-engine.yaml`, which is keyed by adapter **id**. Add projection migrations
+only when generic metadata and entities are insufficient; they belong under
+`app/adapters/<kind>/migrations/`, resolved by kind rather than id.
 
-1. Implement `SourceAdapter`.
-2. Register it in `app/registry.py`.
-3. Add its non-secret configuration to `rag-engine.yaml`.
-4. Add projection migrations only when generic metadata/entities are
-   insufficient.
-5. Run the shared adapter contract suite and `scripts/doctor.py`.
+`app/adapters/json/` is the contract reference and `app/adapters/gong/` shows
+production complexity: authenticated pagination, rate limiting, entities,
+projection tables, and optional MCP projections.
 
-## Layout
+## Further reading
 
-```text
-app/
-  adapters/       # json and gong source boundaries
-  embeddings/     # provider implementations
-  mcp/            # generic Python MCP plus adapter tools
-  pipeline/       # load, persistence, chunking, embedding
-  workflows/      # Render Workflow tasks
-migrations/core/
-embedding-service/
-examples/
-scripts/
-tests/
-rag-engine.yaml
-rag-engine.schema.json
-render.yaml
-```
+- [Configuration, MCP, and diagnostics](docs/configuration.md)
+- [Storage, sync correctness, and deletion](docs/correctness.md)
+- [Model-change maintenance](docs/model-change.md)

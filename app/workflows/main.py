@@ -9,14 +9,14 @@ from typing import Any
 from render import Retry, TaskContext, Workflows
 
 from app.config import load_config
-from app.pipeline.embed import embed_pending
+from app.pipeline.embed import drain_embeddings
 from app.pipeline.load import (
     create_sync_run,
     deserialize_refs,
+    finalize_source_run,
     finish_sync_run,
     process_batch,
     resolve_window,
-    update_checkpoint,
 )
 from app.registry import create_adapter, create_embedding_provider
 
@@ -50,7 +50,11 @@ def process_batch_task(
 ) -> dict[str, Any]:
     config = load_config()
     adapter = create_adapter(config, adapter_id)
-    result = process_batch(config, adapter, deserialize_refs(record_refs))
+    result = process_batch(
+        config,
+        adapter,
+        deserialize_refs(record_refs),
+    )
     if result["failed"]:
         raise RuntimeError(f"adapter batch failed: {result}")
     return result
@@ -63,12 +67,15 @@ def process_batch_task(
 )
 def embed_pending_task(
     ctx: TaskContext,
-    profile_id: str | None = None,
+    source_id: str | None = None,
 ) -> dict[str, Any]:
     config = load_config()
-    if profile_id and profile_id != config.embedding.profile_id:
-        raise ValueError(f"unknown embedding profile: {profile_id}")
-    result = embed_pending(config, create_embedding_provider(config))
+    provider = create_embedding_provider(config)
+    result = drain_embeddings(
+        config,
+        provider,
+        source_id=source_id,
+    )
     if result["failed"]:
         raise RuntimeError(f"embedding failed: {result}")
     return result
@@ -95,18 +102,25 @@ async def load_source(
             f"{', '.join(adapter.missing_environment())}"
         )
 
-    resolved_from, resolved_to, checkpoint = resolve_window(
-        config,
-        adapter.id,
-        _parse_datetime(from_datetime),
-        _parse_datetime(to_datetime),
-    )
-    incremental = from_datetime is None and to_datetime is None
-    mode = "incremental" if incremental else "range"
-    run_id = create_sync_run(adapter.id, mode, resolved_from, resolved_to)
-    counts: dict[str, Any] = {"batches": 0, "documents": 0, "changed": 0}
+    run_id: str | None = None
+    counts: dict[str, Any] = {
+        "batches": 0,
+        "documents": 0,
+        "changed": 0,
+        "deleted": 0,
+        "suppressed": 0,
+    }
 
     try:
+        resolved_from, resolved_to, checkpoint = resolve_window(
+            config,
+            adapter.id,
+            _parse_datetime(from_datetime),
+            _parse_datetime(to_datetime),
+        )
+        incremental = from_datetime is None and to_datetime is None
+        mode = "incremental" if incremental else "range"
+        run_id = create_sync_run(adapter.id, mode, resolved_from, resolved_to)
         refs = adapter.discover(resolved_from, resolved_to, checkpoint)
         batches = [
             refs[offset : offset + adapter_config.batch_size]
@@ -123,9 +137,7 @@ async def load_source(
                     )
                 )
         else:
-            concurrency = max(
-                1, min(int(adapter_config.config.get("concurrency", 4)), 20)
-            )
+            concurrency = max(1, min(int(adapter_config.config.get("concurrency", 4)), 20))
             for offset in range(0, len(batches), concurrency):
                 group = batches[offset : offset + concurrency]
                 results.extend(
@@ -146,11 +158,21 @@ async def load_source(
             "batches": len(results),
             "documents": sum(result["documents"] for result in results),
             "changed": sum(result["changed"] for result in results),
+            "deleted": sum(result["deleted"] for result in results),
+            "suppressed": sum(result["suppressed"] for result in results),
         }
-        embedding = await ctx.run(embed_pending_task, config.embedding.profile_id)
+        embedding = await ctx.run(
+            embed_pending_task,
+            adapter.id,
+        )
         should_checkpoint = incremental or update_source_checkpoint
-        if should_checkpoint:
-            update_checkpoint(adapter.id, resolved_to)
+        finalize_source_run(
+            config,
+            run_id,
+            adapter.id,
+            watermark_at=resolved_to,
+            update_source_checkpoint=should_checkpoint,
+        )
         finish_sync_run(run_id, "complete", {**counts, "embedding": embedding})
         return {
             "run_id": run_id,
@@ -162,7 +184,8 @@ async def load_source(
             "embedding": embedding,
         }
     except Exception as exc:
-        finish_sync_run(run_id, "failed", counts, str(exc))
+        if run_id is not None:
+            finish_sync_run(run_id, "failed", counts, str(exc))
         raise
 
 

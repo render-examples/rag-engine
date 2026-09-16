@@ -45,7 +45,22 @@ def test_json_adapter_contract():
     updated["title"] = "Changed title"
     assert adapter.normalize(updated).content_hash != documents[0].content_hash
     updated["deleted"] = True
-    assert adapter.normalize(updated).status == "deleted"
+    deletion = adapter.normalize(updated)
+    repeated_deletion = adapter.normalize(
+        {
+            "id": updated["id"],
+            "deleted": True,
+            "title": "ignored",
+            "text": "ignored",
+            "metadata": {"ignored": True},
+        }
+    )
+    assert deletion.status == "deleted"
+    assert deletion.occurred_at.tzinfo is not None
+    assert deletion.title is deletion.url is deletion.raw is None
+    assert deletion.metadata == {}
+    assert deletion.units == deletion.entities == ()
+    assert deletion.content_hash == repeated_deletion.content_hash
 
 
 def test_gong_adapter_normalizes_to_canonical_document():

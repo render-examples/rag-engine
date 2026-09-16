@@ -73,6 +73,15 @@ class NormalizedDocument:
 
     @property
     def content_hash(self) -> str:
+        if self.status == "deleted":
+            material = {
+                "source_id": self.source_id,
+                "external_id": self.external_id,
+                "status": self.status,
+            }
+            return hashlib.sha256(
+                json.dumps(material, sort_keys=True).encode()
+            ).hexdigest()
         material = {
             "source_id": self.source_id,
             "external_id": self.external_id,
