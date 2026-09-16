@@ -6,6 +6,7 @@ from datetime import datetime
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from app.config import RagEngineConfig
@@ -63,9 +64,7 @@ def register_core_tools(server: MCPServer, config: RagEngineConfig) -> None:
         annotations=READ_ONLY,
         structured_output=True,
     )
-    def schema_describe(
-        object_name: str | None = None, limit: int = 200
-    ) -> dict[str, Any]:
+    def schema_describe(object_name: str | None = None, limit: int = 200) -> dict[str, Any]:
         limit = min(max(limit, 1), 500)
         with connection() as conn:
             objects = fetch_all(
@@ -195,15 +194,21 @@ def register_core_tools(server: MCPServer, config: RagEngineConfig) -> None:
         annotations=READ_ONLY,
         structured_output=True,
     )
-    def documents_get(
-        document_id: str, include_units: bool = True
-    ) -> dict[str, Any]:
+    def documents_get(document_id: str, include_units: bool = True) -> dict[str, Any]:
         with connection() as conn:
             document = fetch_one(
-                conn, "SELECT * FROM document_context WHERE id = %s", (document_id,)
+                conn,
+                """
+                SELECT
+                  id, source_id, external_id, kind, title, url, occurred_at,
+                  source_updated_at, metadata, unit_count, entities
+                FROM document_context
+                WHERE id = %s AND status = 'ready'
+                """,
+                (document_id,),
             )
             if not document:
-                raise ValueError(f"document not found: {document_id}")
+                raise ToolError("document not found")
             units = (
                 fetch_all(
                     conn,
@@ -266,18 +271,24 @@ def register_core_tools(server: MCPServer, config: RagEngineConfig) -> None:
                     rows = fetch_all(
                         conn,
                         "SELECT * FROM search_chunks_semantic(%s::vector, %s, %s, %s, %s, %s, %s, %s)",
-                        (vector_literal(embedding), limit, min_similarity, *common[1:]),
+                        (
+                            vector_literal(embedding),
+                            limit,
+                            min_similarity,
+                            *common[1:],
+                        ),
                     )
                 else:
                     rows = fetch_all(
                         conn,
-                        "SELECT * FROM search_chunks_hybrid(%s, %s::vector, %s, %s, %s, %s, %s, %s, %s)",
+                        "SELECT * FROM search_chunks_hybrid(%s, %s::vector, %s, %s, %s, %s, %s, %s, %s, %s)",
                         (
                             query,
                             vector_literal(embedding),
                             limit,
                             min_similarity,
                             *common[1:],
+                            60,
                         ),
                     )
         return {"passages": [_passage(row) for row in rows]}
@@ -316,7 +327,11 @@ def register_core_tools(server: MCPServer, config: RagEngineConfig) -> None:
         entity: str | None = None,
         limit: int = 20,
     ) -> dict[str, Any]:
-        return search("keyword", *arguments(query, source_id, kind, occurred_since, occurred_until, entity, limit), 0.0)
+        return search(
+            "keyword",
+            *arguments(query, source_id, kind, occurred_since, occurred_until, entity, limit),
+            0.0,
+        )
 
     @server.tool(
         name=f"{namespace}.search.semantic",
@@ -334,7 +349,11 @@ def register_core_tools(server: MCPServer, config: RagEngineConfig) -> None:
         limit: int = 20,
         min_similarity: float = 0.5,
     ) -> dict[str, Any]:
-        return search("semantic", *arguments(query, source_id, kind, occurred_since, occurred_until, entity, limit), min_similarity)
+        return search(
+            "semantic",
+            *arguments(query, source_id, kind, occurred_since, occurred_until, entity, limit),
+            min_similarity,
+        )
 
     @server.tool(
         name=f"{namespace}.search.hybrid",
@@ -352,4 +371,8 @@ def register_core_tools(server: MCPServer, config: RagEngineConfig) -> None:
         limit: int = 20,
         min_similarity: float = 0.3,
     ) -> dict[str, Any]:
-        return search("hybrid", *arguments(query, source_id, kind, occurred_since, occurred_until, entity, limit), min_similarity)
+        return search(
+            "hybrid",
+            *arguments(query, source_id, kind, occurred_since, occurred_until, entity, limit),
+            min_similarity,
+        )

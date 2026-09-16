@@ -13,11 +13,13 @@ LLAMA_SERVER="${LLAMA_SERVER:-/app/llama-server}"
 MODEL="${EMBEDDING_MODEL:-model}"
 POOLING="${EMBEDDING_POOLING:-mean}"
 CONTEXT="${EMBEDDING_CONTEXT_TOKENS:-2048}"
+NORMALIZE="${EMBEDDING_NORMALIZE:--1}"
 
 ARGS=(
   --model /models/model.gguf
   --embeddings
   --pooling "${POOLING}"
+  --embd-normalize "${NORMALIZE}"
   --alias "${MODEL}"
   -c "${CONTEXT}"
   -ub "${CONTEXT}"

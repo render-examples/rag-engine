@@ -107,6 +107,10 @@ LANGUAGE sql STABLE AS $$
     (1 - (c.embedding <=> p_query_embedding))::FLOAT AS similarity
   FROM chunks c
   JOIN documents d ON d.id = c.document_id
+  JOIN embedding_profiles ep
+    ON ep.id = c.embedding_profile_id
+   AND ep.active
+   AND ep.fingerprint = c.embedding_fingerprint
   WHERE c.embedding IS NOT NULL
     AND c.embedding_status = 'complete'
     AND d.status = 'ready'
@@ -235,6 +239,6 @@ $$;
 COMMENT ON FUNCTION search_chunks_keyword IS
   'Source-neutral chunk keyword retrieval with canonical filters and citation locators.';
 COMMENT ON FUNCTION search_chunks_semantic IS
-  'Source-neutral cosine retrieval for the active embedding dimension.';
+  'Cosine retrieval of complete chunks matching the one active embedding profile.';
 COMMENT ON FUNCTION search_chunks_hybrid IS
   'Reciprocal-rank fusion of canonical keyword and semantic retrieval.';

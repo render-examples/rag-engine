@@ -16,13 +16,13 @@ from dotenv import load_dotenv
 load_dotenv(Path(__file__).resolve().parents[1] / ".env")
 
 from app.config import load_config
-from app.pipeline.embed import embed_pending
+from app.pipeline.embed import drain_embeddings
 from app.pipeline.load import (
     create_sync_run,
+    finalize_source_run,
     finish_sync_run,
     process_batch,
     resolve_window,
-    update_checkpoint,
 )
 from app.registry import create_adapter, create_embedding_provider
 
@@ -47,21 +47,21 @@ def main() -> int:
     adapter = create_adapter(config, args.adapter)
     if not adapter.configured():
         print(
-            f"adapter {adapter.id} is not configured: "
-            f"{', '.join(adapter.missing_environment())}",
+            f"adapter {adapter.id} is not configured: {', '.join(adapter.missing_environment())}",
             file=sys.stderr,
         )
         return 2
-    start, end, checkpoint = resolve_window(
-        config,
-        adapter.id,
-        _datetime(args.from_datetime),
-        _datetime(args.to_datetime),
-    )
-    mode = "range" if args.from_datetime or args.to_datetime else "incremental"
-    run_id = create_sync_run(adapter.id, mode, start, end)
+    run_id: str | None = None
     counts = {"documents": 0, "changed": 0, "failed": 0, "batches": 0}
     try:
+        start, end, checkpoint = resolve_window(
+            config,
+            adapter.id,
+            _datetime(args.from_datetime),
+            _datetime(args.to_datetime),
+        )
+        mode = "range" if args.from_datetime or args.to_datetime else "incremental"
+        run_id = create_sync_run(adapter.id, mode, start, end)
         refs = adapter.discover(start, end, checkpoint)
         for offset in range(0, len(refs), adapter.config.batch_size):
             result = process_batch(
@@ -78,13 +78,25 @@ def main() -> int:
         embedding = (
             {"skipped": True}
             if args.skip_embeddings
-            else embed_pending(config, create_embedding_provider(config))
+            else drain_embeddings(
+                config,
+                create_embedding_provider(config),
+                source_id=adapter.id,
+            )
         )
         if embedding.get("failed"):
             raise RuntimeError(str(embedding))
-        should_checkpoint = mode == "incremental" or args.update_checkpoint
-        if should_checkpoint:
-            update_checkpoint(adapter.id, end)
+        should_checkpoint = not args.skip_embeddings and (
+            mode == "incremental" or args.update_checkpoint
+        )
+        if not args.skip_embeddings:
+            finalize_source_run(
+                config,
+                run_id,
+                adapter.id,
+                watermark_at=end,
+                update_source_checkpoint=should_checkpoint,
+            )
         finish_sync_run(run_id, "complete", {**counts, "embedding": embedding})
         print(
             json.dumps(
@@ -99,7 +111,8 @@ def main() -> int:
         )
         return 0
     except Exception as exc:
-        finish_sync_run(run_id, "failed", counts, str(exc))
+        if run_id is not None:
+            finish_sync_run(run_id, "failed", counts, str(exc))
         print(json.dumps({"run_id": run_id, "error": str(exc)}), file=sys.stderr)
         return 1
 

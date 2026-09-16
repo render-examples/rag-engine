@@ -9,6 +9,7 @@ services:
     name: rag-embeddings
     runtime: docker
     plan: standard
+    autoDeployTrigger: off
     dockerfilePath: ./embedding-service/Dockerfile
     dockerContext: .
     envVars:

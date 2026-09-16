@@ -18,6 +18,8 @@ from app.models import (
     SourceLocator,
 )
 
+DELETION_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
 
 def _datetime(value: str | None) -> datetime:
     if not value:
@@ -93,13 +95,29 @@ class JsonAdapter:
     def fetch_batch(self, refs: Sequence[RecordRef]) -> list[dict[str, Any]]:
         records = self._records()
         by_id = {
-            str(self._get(record, "external_id", record.get("id"))): record
-            for record in records
+            str(self._get(record, "external_id", record.get("id"))): record for record in records
         }
         return [by_id[ref.external_id] for ref in refs if ref.external_id in by_id]
 
     def normalize(self, raw: dict[str, Any]) -> NormalizedDocument:
         external_id = str(self._get(raw, "external_id", raw.get("id")))
+        if self._get(raw, "deleted", False):
+            updated_value = self._get(raw, "updated_at")
+            occurred_value = updated_value or self._get(raw, "occurred_at")
+            return NormalizedDocument(
+                source_id=self.id,
+                external_id=external_id,
+                kind="tombstone",
+                title=None,
+                occurred_at=_datetime(occurred_value) if occurred_value else DELETION_EPOCH,
+                updated_at=_datetime(updated_value) if updated_value else None,
+                url=None,
+                metadata={},
+                units=(),
+                status="deleted",
+                entities=(),
+                raw=None,
+            )
         raw_units = self._get(raw, "units")
         if raw_units is None:
             raw_units = [{"text": self._get(raw, "text", "")}]
@@ -112,8 +130,7 @@ class JsonAdapter:
                 ended_at_ms=unit.get("ended_at_ms"),
                 metadata=dict(unit.get("metadata", {})),
                 locator=SourceLocator(
-                    unit.get("locator")
-                    or {"document": external_id, "unit": index}
+                    unit.get("locator") or {"document": external_id, "unit": index}
                 ),
             )
             for index, unit in enumerate(raw_units, start=1)
@@ -142,7 +159,6 @@ class JsonAdapter:
             url=self._get(raw, "url"),
             metadata=dict(self._get(raw, "metadata", {})),
             units=units,
-            status="deleted" if self._get(raw, "deleted", False) else "ready",
             entities=entities,
             raw=raw,
         )

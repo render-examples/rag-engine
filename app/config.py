@@ -21,6 +21,32 @@ class ConfigError(ValueError):
     pass
 
 
+def embedding_model_alias(
+    *,
+    model: str,
+    artifact_sha256: str,
+    pooling: str,
+    context_tokens: int,
+    normalized: bool,
+) -> str:
+    material = json.dumps(
+        {
+            "artifact_sha256": artifact_sha256,
+            "context_tokens": context_tokens,
+            "model": model,
+            "normalized": normalized,
+            "pooling": pooling,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    contract_hash = hashlib.sha256(material.encode()).hexdigest()
+    safe_model = "".join(
+        character if character.isalnum() or character in "._-" else "-" for character in model
+    )
+    return f"{safe_model}-{contract_hash}"
+
+
 @dataclass(frozen=True)
 class AdapterConfig:
     id: str
@@ -45,6 +71,7 @@ class EmbeddingArtifact:
     repository: str
     filename: str
     revision: str
+    sha256: str
     pooling: str
     context_tokens: int
 
@@ -60,8 +87,19 @@ class EmbeddingConfig:
     document_prefix: str
     query_prefix: str
     batch_size: int
+    input_reserve_tokens: int
     normalized: bool
     model_artifact: EmbeddingArtifact
+
+    @property
+    def model_alias(self) -> str:
+        return embedding_model_alias(
+            model=self.model,
+            artifact_sha256=self.model_artifact.sha256,
+            pooling=self.model_artifact.pooling,
+            context_tokens=self.model_artifact.context_tokens,
+            normalized=self.normalized,
+        )
 
     @property
     def fingerprint(self) -> str:
@@ -70,8 +108,10 @@ class EmbeddingConfig:
                 "provider": self.provider,
                 "model": self.model,
                 "dimension": self.dimension,
+                "model_alias": self.model_alias,
                 "document_prefix": self.document_prefix,
                 "query_prefix": self.query_prefix,
+                "input_reserve_tokens": self.input_reserve_tokens,
                 "normalized": self.normalized,
                 "artifact": self.model_artifact.__dict__,
             },
@@ -100,6 +140,20 @@ class RagEngineConfig:
     mcp: McpConfig
     path: Path
 
+    @property
+    def chunking_fingerprint(self) -> str:
+        material = json.dumps(
+            {
+                "policy_version": 1,
+                "chunking": self.chunking.__dict__,
+                "document_prefix": self.embedding.document_prefix,
+                "context_tokens": self.embedding.model_artifact.context_tokens,
+                "input_reserve_tokens": self.embedding.input_reserve_tokens,
+            },
+            sort_keys=True,
+        )
+        return hashlib.sha256(material.encode()).hexdigest()
+
     def adapter(self, adapter_id: str | None = None) -> AdapterConfig:
         resolved = adapter_id or self.default_adapter
         try:
@@ -122,9 +176,7 @@ class RagEngineConfig:
 
 
 def load_config(path: str | Path | None = None) -> RagEngineConfig:
-    config_path = Path(
-        path or os.environ.get("RAG_CONFIG_PATH", DEFAULT_CONFIG_PATH)
-    ).resolve()
+    config_path = Path(path or os.environ.get("RAG_CONFIG_PATH", DEFAULT_CONFIG_PATH)).resolve()
     try:
         raw = yaml.safe_load(config_path.read_text())
         schema = json.loads(SCHEMA_PATH.read_text())
@@ -156,15 +208,17 @@ def load_config(path: str | Path | None = None) -> RagEngineConfig:
         )
         for adapter_id, value in raw["adapters"].items()
     }
+    if not any(adapter.enabled for adapter in adapters.values()):
+        raise ConfigError("at least one adapter must be enabled")
+    if not adapters[default_adapter].enabled:
+        raise ConfigError("default_adapter must reference an enabled adapter")
     embedding_raw = raw["embedding"]
     embedding = EmbeddingConfig(
-        **{
-            key: value
-            for key, value in embedding_raw.items()
-            if key != "model_artifact"
-        },
+        **{key: value for key, value in embedding_raw.items() if key != "model_artifact"},
         model_artifact=EmbeddingArtifact(**embedding_raw["model_artifact"]),
     )
+    if embedding.input_reserve_tokens >= embedding.model_artifact.context_tokens:
+        raise ConfigError("embedding.input_reserve_tokens must be less than context_tokens")
     return RagEngineConfig(
         version=raw["version"],
         project_name=raw["project"]["name"],

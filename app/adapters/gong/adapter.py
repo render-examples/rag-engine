@@ -57,9 +57,7 @@ class GongAdapter:
         return not self.missing_environment()
 
     def _client(self) -> GongClient:
-        return GongClient(
-            rate_limit=float(self.config.config.get("rate_limit_per_second", 3))
-        )
+        return GongClient(rate_limit=float(self.config.config.get("rate_limit_per_second", 3)))
 
     def missing_environment(self) -> list[str]:
         return [name for name in self.config.required_env if not os.environ.get(name)]
@@ -83,9 +81,7 @@ class GongAdapter:
                     RecordRef(
                         external_id=external_id,
                         locator=SourceLocator({"basic": basic}),
-                        updated_at=_datetime(basic["updated"])
-                        if basic.get("updated")
-                        else None,
+                        updated_at=_datetime(basic["updated"]) if basic.get("updated") else None,
                     )
                 )
                 seen.add(external_id)
@@ -165,9 +161,7 @@ class GongAdapter:
 
         context = extensive.get("context") or []
         crm_objects = [
-            obj
-            for context_group in context
-            for obj in context_group.get("objects") or []
+            obj for context_group in context for obj in context_group.get("objects") or []
         ]
         entities = [
             Entity(
@@ -214,9 +208,7 @@ class GongAdapter:
             kind="conversation",
             title=metadata.get("title"),
             occurred_at=_datetime(metadata.get("started") or metadata.get("startedAt")),
-            updated_at=_datetime(metadata["updated"])
-            if metadata.get("updated")
-            else None,
+            updated_at=_datetime(metadata["updated"]) if metadata.get("updated") else None,
             url=metadata.get("url"),
             metadata=normalized_metadata,
             units=tuple(units),
@@ -343,9 +335,7 @@ class GongAdapter:
                     obj.get("objectId"),
                     fields.get("AccountName")
                     or (fields.get("Name") if obj.get("objectType") == "Account" else None),
-                    fields.get("Name")
-                    if obj.get("objectType") == "Opportunity"
-                    else None,
+                    fields.get("Name") if obj.get("objectType") == "Opportunity" else None,
                     fields.get("StageName"),
                     _number(fields.get("Amount")),
                     json.dumps(fields),

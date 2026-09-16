@@ -45,12 +45,15 @@ CREATE TABLE documents (
   content_hash    TEXT NOT NULL,
   ingested_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  chunking_fingerprint TEXT,
   UNIQUE (source_id, external_id)
 );
 
 CREATE INDEX documents_source_time ON documents (source_id, occurred_at DESC);
 CREATE INDEX documents_kind ON documents (kind);
 CREATE INDEX documents_metadata ON documents USING GIN (metadata);
+CREATE INDEX documents_chunking_policy
+  ON documents (source_id, chunking_fingerprint, id);
 
 CREATE TABLE content_units (
   id              BIGSERIAL PRIMARY KEY,
@@ -110,17 +113,25 @@ CREATE TABLE chunks (
   embedding_profile_id TEXT REFERENCES embedding_profiles(id),
   embedding_fingerprint TEXT,
   embedding_status    TEXT NOT NULL DEFAULT 'pending'
-                      CHECK (embedding_status IN ('pending', 'complete', 'failed')),
+                      CHECK (
+                        embedding_status IN ('pending', 'complete', 'dead_letter')
+                      ),
+  embedding_attempts  INT NOT NULL DEFAULT 0
+                      CHECK (embedding_attempts >= 0),
+  embedding_dead_lettered_at TIMESTAMPTZ,
   embedded_at         TIMESTAMPTZ,
   last_error          TEXT,
-  UNIQUE (document_id, sequence),
-  UNIQUE (document_id, content_hash)
+  UNIQUE (document_id, sequence)
 );
 
 CREATE INDEX chunks_document ON chunks (document_id, sequence);
 CREATE INDEX chunks_search ON chunks USING GIN (search_vector);
-CREATE INDEX chunks_embedding_pending ON chunks (embedding_status)
-  WHERE embedding_status IN ('pending', 'failed');
+CREATE INDEX chunks_embedding_pending
+  ON chunks (embedding_fingerprint, embedding_status, document_id, sequence)
+  WHERE embedding_status = 'pending';
+CREATE INDEX chunks_embedding_dead_letter
+  ON chunks (embedding_fingerprint, document_id)
+  WHERE embedding_status = 'dead_letter';
 CREATE INDEX chunks_embedding_hnsw ON chunks
   USING hnsw (embedding vector_cosine_ops)
   WITH (m = 16, ef_construction = 64);
@@ -140,25 +151,15 @@ CREATE TABLE sync_runs (
 );
 
 CREATE INDEX sync_runs_source_started ON sync_runs (source_id, started_at DESC);
+CREATE UNIQUE INDEX sync_runs_one_running_per_source
+  ON sync_runs (source_id)
+  WHERE status = 'running';
 
 CREATE TABLE source_checkpoints (
   source_id       TEXT PRIMARY KEY REFERENCES sources(id) ON DELETE CASCADE,
   cursor          JSONB,
   watermark_at    TIMESTAMPTZ,
   updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
-);
-
-CREATE TABLE embedding_jobs (
-  document_id     UUID NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
-  profile_id      TEXT NOT NULL REFERENCES embedding_profiles(id),
-  status          TEXT NOT NULL DEFAULT 'pending'
-                  CHECK (status IN ('pending', 'partial', 'complete', 'failed')),
-  chunk_count     INT NOT NULL DEFAULT 0,
-  embedded_count  INT NOT NULL DEFAULT 0,
-  attempts        INT NOT NULL DEFAULT 0,
-  last_error      TEXT,
-  updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
-  PRIMARY KEY (document_id, profile_id)
 );
 
 CREATE VIEW document_context AS
@@ -219,12 +220,12 @@ WHERE n.nspname = 'public'
 ORDER BY c.relname, a.attnum NULLS FIRST;
 
 COMMENT ON TABLE documents IS
-  'Canonical source-neutral records. Adapter-specific projections link by document_id.';
+  'Canonical source-neutral records. Deleted rows are scrubbed sticky tombstones.';
 COMMENT ON TABLE content_units IS
   'Ordered source content with stable citation locators.';
 COMMENT ON TABLE chunks IS
   'Citation-preserving retrieval chunks with keyword and semantic indexes.';
 COMMENT ON TABLE embedding_profiles IS
-  'Versioned embedding model contracts. Exactly one profile is active.';
+  'The deployment embedding contract. Exactly one profile is active.';
 COMMENT ON VIEW document_context IS
   'Analysis-ready canonical document with joined text and entities.';
